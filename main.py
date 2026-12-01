@@ -3,7 +3,7 @@ import tkinter as tk
 Window = tk.Tk()
 Window.geometry("700x700")
 
-LoginFrame = tk.Frame(Window, bg="#0A0A2A")
+LoginFrame = tk.Frame(Window, bg="#0A0A2A") ### Created my 1st frame, which will hold the Log In page ###
 LoginFrame.place(x = 0, y = 0, relwidth = 1, relheight = 1)
 
 ForgotPasswordFrame = tk.Frame(Window, bg="#0A0A2A")

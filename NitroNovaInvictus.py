@@ -3,6 +3,7 @@ import sqlite3
 import hashlib
 import tkinter.messagebox
 import tkinter.filedialog
+import tkinter.simpledialog
 from PIL import Image, ImageTk
 import vlc
 import requests
@@ -75,8 +76,11 @@ class Database:
         self.Path = path
 
     def connectDatabase(self):
-        return sqlite3.connect(self.Path)
-        ### Open a connection ###
+        connection = sqlite3.connect(self.Path) ### Opens a new connection ###
+        connection.execute("PRAGMA foreign_keys = ON") ### We turn foreign keys on so we can connect tables ###
+        return connection
+
+    ### It opens a connection and creates an On Delete Cascade, which further develops my Playlist feature ###
 
     def create_table(self):
         connection = self.connectDatabase()
@@ -102,6 +106,37 @@ class Database:
         connection.commit()
         connection.close()
         ### Create the users table if it doesn't exist ###
+
+    def create_playlist_tables(self):
+        ### Creates the two tables needed by the Playlists section ###
+        connection = self.connectDatabase()
+
+        connection.execute("""CREATE TABLE IF NOT EXISTS playlists (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               user_id INTEGER NOT NULL,
+               name TEXT NOT NULL,
+               UNIQUE(user_id, name),
+               FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+           );""")
+
+        ### Created the table needed for the playlists ###
+
+        connection.execute("""CREATE TABLE IF NOT EXISTS playlist_songs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               playlist_id INTEGER NOT NULL,
+               track_id TEXT NOT NULL,
+               title TEXT NOT NULL,
+               artist TEXT NOT NULL,
+               artwork TEXT,
+               position INTEGER NOT NULL,
+               UNIQUE(playlist_id, track_id),
+               FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
+           );""")
+
+        ### Created the table for the songs that will be stored in the playlist ###
+
+        connection.commit()
+        connection.close()
 
     def get_user_details(self, username):
         ### Fetches the public info for a username so the Profile page can display it ###
@@ -178,10 +213,125 @@ class Database:
 
     def update_profile_pic(self, username, path):
         ### Stores the chosen profile picture path for a user ###
-        connection = self.connectDatabase()
+        connection = self.connectDatabase() ### Opens a new database connection ###
         connection.execute("UPDATE users SET profile_pic = ? WHERE username = ?", (path, username))
         connection.commit()
         connection.close()
+
+    def get_user_id(self, username):
+        ### Turns the logged-in username into id, which playlists will use ###
+        connection = self.connectDatabase() ### Opens a new database connection ###
+        Query = connection.execute("SELECT id FROM users WHERE username = ?", [username])
+        ### Reads the first results and returns that, or None ###
+
+        Row = Query.fetchone()
+        connection.close()
+
+        if Row == None:
+            return None
+        return Row[0]
+        ### No matching username will return none. The return Row[0] is the id value fron the tuple ###
+
+    def create_playlist(self, userId, name):
+        ### Saves a new playlist for the logged-in user and handles errors (having a playlist with the same name)###
+        connection = self.connectDatabase() ### Opens a new database connection ###
+        try:
+            connection.execute("INSERT INTO playlists (user_id, name) VALUES (?, ?)",(userId, name))
+            ### Inserts a new playlist row for the user ###
+            connection.commit()
+            Saved = True
+        except sqlite3.IntegrityError:
+            Saved = False
+        connection.close()
+        return Saved
+        ### It returns the state of the function (if it created the playlist, it wil return True and vice versa ###
+
+    def get_playlists(self, userId):
+        ### Returns every playlist belonging to the user as records (rows) ###
+        connection = self.connectDatabase()
+        Query = connection.execute("""SELECT playlists.id, playlists.name, COUNT(playlist_songs.id)
+                                      FROM playlists
+                                      LEFT JOIN playlist_songs
+                                      ON playlist_songs.playlist_id = playlists.id
+                                      WHERE playlists.user_id = ?
+                                      GROUP BY playlists.id, playlists.name
+                                      ORDER BY playlists.name""", [userId])
+        ### Here I am getting the matching rows ###
+
+        Rows = Query.fetchall()
+        connection.close()
+        return Rows
+
+    def get_playlist_songs(self, playlistId):
+        ### Returns the songs in the order they were added (in rows) ###
+        connection = self.connectDatabase()
+        Query = connection.execute("""SELECT track_id, title, artist, artwork
+                                      FROM playlist_songs
+                                      WHERE playlist_id = ?
+                                      ORDER BY position""", [playlistId])
+        Rows = Query.fetchall()
+        connection.close()
+        return Rows
+
+    def add_song_to_playlist(self, playlistId, SongChosen):
+        ### Adds one song to the end of a playlist ###
+        connection = self.connectDatabase()
+
+        ### Find the highest position already used in this playlist ###
+        Query = connection.execute("SELECT MAX(position) FROM playlist_songs WHERE playlist_id = ?", [playlistId])
+        HighestPosition = Query.fetchone()[0]
+
+        ### If the playlist is empty, this is song 1. Otherwise add one ###
+        if HighestPosition is None:
+            NextPosition = 1
+        else:
+            NextPosition = HighestPosition + 1
+
+        ### INSERT OR IGNORE skips the insert if the song is already there instead of using an error that needs try/except, which will complicate the process ###
+        Playlist_song = connection.execute("""INSERT OR IGNORE INTO playlist_songs
+                                          (playlist_id, track_id, title, artist, artwork, position)
+                                          VALUES (?, ?, ?, ?, ?, ?)""",
+                                           (playlistId,
+                                            SongChosen["id"],
+                                            SongChosen["title"],
+                                            SongChosen["user"]["name"],
+                                            SongChosen["artwork"]["480x480"],
+                                            NextPosition))
+
+        connection.commit()
+
+        ### Check whether the insert actually added a row ###
+        if Playlist_song.rowcount == 1:
+            Added = True  ### One row was inserted ###
+        else:
+            Added = False  ### Nothing was inserted, so it was a duplicate ###
+
+        connection.close()
+        return Added
+
+    def remove_song_from_playlist(self, playlistId, trackId):
+        ### Removes one song from a playlist, but keeps the playlist itself ###
+        connection = self.connectDatabase()
+        connection.execute("""DELETE FROM playlist_songs
+                              WHERE playlist_id = ? AND track_id = ?""",
+                           (playlistId, trackId))
+        connection.commit()
+        connection.close()
+
+    def delete_playlist(self, playlistId):
+        ### Deletes the playlist itself (we can use the On Delete Cascade, which automatically removes its rows from playlist_songs) ###
+        connection = self.connectDatabase()
+        connection.execute("DELETE FROM playlists WHERE id = ?", [playlistId])
+        connection.commit()
+        connection.close()
+
+    def count_playlists(self, userId):
+        ### Used by the Playlists number on the Profile page ###
+        connection = self.connectDatabase()
+        Query = connection.execute("SELECT COUNT(*) FROM playlists WHERE user_id = ?", [userId])
+        Count = Query.fetchone()[0]
+        connection.close()
+        return Count
 
 
 ### Database class which contains different methods helping me manipulate my current database ###
@@ -255,6 +405,147 @@ class ProfileManager:
         change_frame(HomePageFrame, ProfileFrame)
 
 ### Profile class containing all the subroutines I need in developing and maintaining my page ###
+
+class PlaylistManager:
+
+    def refresh_playlists(self):
+        ### Clear whatever is currently in the Listbox ###
+        PlaylistList.delete(0, tk.END)
+
+        ### Ask the database for this user's playlists ###
+        Playlists = DB.get_playlists(CurrentUserId)
+
+        ### Add one row for each playlist ###
+        for Playlist in Playlists:
+            PlaylistList.insert(tk.END, Playlist[1])
+
+    def create_playlist(self):
+        ### Ask the user for a playlist name ###
+        PlaylistName = tk.simpledialog.askstring("New Playlist", "Playlist name:")
+
+        ### None means the user pressed Cancel ###
+        if PlaylistName is None:
+            return
+
+        PlaylistName = PlaylistName.strip()
+
+        if PlaylistName == "":
+            tk.messagebox.showerror("New Playlist", "Playlist name cannot be blank")
+            return
+
+        ### Save it for the logged-in user ###
+        Saved = DB.create_playlist(CurrentUserId, PlaylistName)
+
+        if Saved == False:
+            tk.messagebox.showerror("New Playlist", "You already have a playlist with that name")
+            return
+
+        ### Redraw the Listbox so the new playlist appears ###
+        self.refresh_playlists()
+
+    def open_selected_playlist(self, event):
+        ### curselection() gives the index of the clicked row ###
+        Selection = PlaylistList.curselection()
+
+        if len(Selection) == 0:
+            return
+
+        ### Get the same list used to fill the Listbox ###
+        Playlists = DB.get_playlists(CurrentUserId)
+        ChosenPlaylist = Playlists[Selection[0]]
+
+        self.open_playlist(ChosenPlaylist[0], ChosenPlaylist[1])
+
+    def open_playlist(self, playlistId, playlistName):
+        ### Temporary: the real song list comes in the next step ###
+        Songs = DB.get_playlist_songs(playlistId)
+        tk.messagebox.showinfo(playlistName, str(len(Songs)) + " song(s) in this playlist")
+
+    def open_playlist(self, playlistId, playlistName):
+        ### Remember which playlist is open ###
+        global CurrentPlaylistId, CurrentPlaylistName
+        CurrentPlaylistId = playlistId
+        CurrentPlaylistName = playlistName
+
+        ### Close the expanded player if it is open ###
+        if ExpandButton.cget("text") == "▼":
+            toggle_expand()
+
+        ### Fill the detail screen ###
+        PlaylistDetailTitle.configure(text=playlistName)
+        self.load_playlist_songs()
+
+        ### Hide the normal Home sections and show the detail screen ###
+        SuggestedFrame.place_forget()
+        PlaylistsFrame.place_forget()
+        Divider2.place_forget()
+
+        PlaylistDetailFrame.place(x=175, y=62, relwidth=1, height=574)
+        PlaylistDetailFrame.lift()
+
+    def load_playlist_songs(self):
+        ### Read this playlist's songs from the database ###
+        global CurrentPlaylistSongs
+        CurrentPlaylistSongs = DB.get_playlist_songs(CurrentPlaylistId)
+
+        ### Clear the Listbox and fill it again ###
+        PlaylistSongList.delete(0, tk.END)
+
+        for Song in CurrentPlaylistSongs:
+            PlaylistSongList.insert(tk.END, Song[1] + " by " + Song[2])
+
+        PlaylistDetailCountLabel.configure(text=str(len(CurrentPlaylistSongs)) + " song(s)")
+
+    def play_selected_playlist_song(self):
+        ### Find which song was clicked ###
+        Selection = PlaylistSongList.curselection()
+
+        if len(Selection) == 0:
+            return
+
+        Position = Selection[0]
+
+        ### Rebuild the dictionaries that play_song() expects ###
+        Songs = []
+        for TrackId, Title, Artist, Artwork in CurrentPlaylistSongs:
+            Songs.append({
+                "id": TrackId,
+                "title": Title,
+                "user": {"name": Artist},
+                "artwork": {"480x480": Artwork}
+            })
+
+        ### Give the player the whole playlist, then start at the clicked song ###
+        MusicPlayer.set_queue(Songs)
+        MusicPlayer.Index = Position
+        play_song(Songs[Position])
+
+    def remove_selected_song(self):
+        ### Which song is selected? ###
+        Selection = PlaylistSongList.curselection()
+
+        if len(Selection) == 0:
+            tk.messagebox.showinfo("Remove Song", "Select a song first")
+            return
+
+        ### Delete it from the database, then redraw the list ###
+        TrackId = CurrentPlaylistSongs[Selection[0]][0]
+        DB.remove_song_from_playlist(CurrentPlaylistId, TrackId)
+        self.load_playlist_songs()
+
+    def delete_current_playlist(self):
+        if CurrentPlaylistId is None:
+            return
+
+        Answer = tk.messagebox.askyesno("Delete Playlist",
+                                        "Delete " + CurrentPlaylistName + "?")
+
+        if Answer == False:
+            return
+
+        DB.delete_playlist(CurrentPlaylistId)
+        show_home()
+        tk.messagebox.showinfo("Delete Playlist", "Playlist deleted")
 
 def choose_profile_pic():
     ### Opens the file picker so the user can select an image ###
@@ -496,10 +787,12 @@ def login():
         LoginErrorLabel.configure(text="Incorrect password")
         return
 
-    global CurrentUsername
+    global CurrentUsername, CurrentUserId
     CurrentUsername = Username
-
+    CurrentUserId = DB.get_user_id(Username)
+    PlaylistManager().refresh_playlists()
     ### Access granted that allows the user to reach Home ###
+
     Window.geometry("1400x700")
     change_frame(LoginFrame, HomePageFrame)
 
@@ -591,16 +884,62 @@ def show_results(ListOfSongs):
 ### Function that displays the results found on Audius API ###
 
 def play_song(SongChosen):
-    global CurrentTrackUrl, CurrentImageUrl, CurrentSongTitle, CurrentSongArtist
+    global CurrentTrackUrl, CurrentImageUrl, CurrentSongTitle, CurrentSongArtist, CurrentSongData
 
     CurrentTrackUrl = "https://api.audius.co/v1/tracks/" + SongChosen["id"] + "/stream?app_name=NitroNova"
     CurrentImageUrl = SongChosen["artwork"]["480x480"]
     CurrentSongTitle = SongChosen["title"]
     CurrentSongArtist = SongChosen["user"]["name"]
+    CurrentSongData = SongChosen
 
     MusicPlayer.play_url(CurrentTrackUrl)
     change_button_text(PlayButton, "⏸")
     show_now_playing()
+
+def add_current_song():
+    ### Nothing is playing yet ###
+    if CurrentSongData is None:
+        tk.messagebox.showinfo("Add to Playlist", "Play a song first")
+        return
+
+    ### Get the user's playlists ###
+    Playlists = DB.get_playlists(CurrentUserId)
+
+    if len(Playlists) == 0:
+        tk.messagebox.showinfo("Add to Playlist", "Create a playlist first")
+        return
+
+    ### Show the playlist names so the user knows what to type ###
+    Names = ""
+    for Playlist in Playlists:
+        Names = Names + Playlist[1] + "\n"
+
+    PlaylistName = tk.simpledialog.askstring(
+        "Add to Playlist",
+        "Type the playlist name:\n\n" + Names
+    )
+
+    ### Cancel was pressed ###
+    if PlaylistName is None:
+        return
+
+    PlaylistName = PlaylistName.strip()
+
+    ### Look for a playlist with that name ###
+    for PlaylistId, Name, SongCount in Playlists:
+        if Name.lower() == PlaylistName.lower():
+            Added = DB.add_song_to_playlist(PlaylistId, CurrentSongData)
+
+            if Added == True:
+                tk.messagebox.showinfo("Playlist", "Added to " + Name)
+            else:
+                tk.messagebox.showinfo("Playlist", "That song is already in " + Name)
+
+            PlaylistManager().refresh_playlists()
+            return
+
+    tk.messagebox.showerror("Playlist", "No playlist called " + PlaylistName)
+
 
 def make_song_clickable(SongLabel, SongChosen):
     SongLabel.bind("<Button-1>", lambda event: play_song(SongChosen))
@@ -654,7 +993,7 @@ def construct(typeOfFrame, typeOfWidget, textOfLabel, Xaxis, Yaxis, sizeOfWidget
     widget.place(x=Xaxis, y=Yaxis)
     return widget
 
-### Function that allow me to create different widgets + clickable labels ###
+### This subroutine creates all the UI widgets I need to develop the frames ###
 
 def change_frame(current, target):
     current.place_forget()
@@ -666,10 +1005,37 @@ def change_frame(current, target):
 def expand_results_area():
     PlaylistsFrame.place_forget()
     Divider2.place_forget() ### Hide the playlists section (want to use it after I press the search button) ###
+    PlaylistDetailFrame.place_forget()  ### Hide playlist detail when searching ###
     SuggestedFrame.place(x=175, y=62, relwidth=1, height=574)
 
     if ExpandButton.cget("text") == "▼":  ### Only close it if the panel is open ###
         toggle_expand()
+
+def show_home():
+    ### Close the expanded player if it is open ###
+    if ExpandButton.cget("text") == "▼":
+        toggle_expand()
+
+    ### Hide the playlist detail screen if it is open ###
+    PlaylistDetailFrame.place_forget()
+
+    ### Restore the normal Home layout ###
+    SuggestedFrame.place(x=175, y=62, relwidth=1, height=180)
+    PlaylistsFrame.place(x=175, y=242, relwidth=1, height=396)
+    Divider2.place(x=175, y=242, relwidth=1)
+
+    ### Redraw the playlist list ###
+    PlaylistManager().refresh_playlists()
+
+def show_playlists():
+    ### Start with the normal Home layout ###
+    show_home()
+
+    ### Hide Suggested Tracks so playlists can fill the page ###
+    SuggestedFrame.place_forget()
+    Divider2.place_forget()
+    PlaylistsFrame.place(x=175, y=62, relwidth=1, height=574)
+    PlaylistList.place(x=10, y=75, width=700, height=330)
 
 ### The widgets inside the expandable music player ###
 def next_song_button():
@@ -694,16 +1060,21 @@ def toggle_repeat_button():
         ControlButtons["Repeat"].configure(fg="#E8FFF0")
 
 
-
 DB = Database(r"C:\Users\valen\Desktop\NitroNova.db")
 DB.create_table() ### One Database object shared by the whole app ###
+DB.create_playlist_tables() ### Adds the playlist tables if they don't exist ###
 
 CurrentUsername = None
 CurrentUserQuestions = None ### Stores the security questions & answers fetched in step 1 ###
 CurrentUserEmail = None ### Stores the email so step 3 can update the right account ###
-PendingProfilePic = None
+PendingProfilePic = None ### Stores the profile picture
+CurrentUserId = None ### Database id of the logged-in user ###
+CurrentSongData = None ### Stores the full Audius song dictionary ###
+CurrentPlaylistId = None ### Playlist currently open in the detail screen ###
+CurrentPlaylistName = "" ### Name of the open playlist ###
+CurrentPlaylistSongs = [] ### Song rows loaded from the database ###
 
-Window = tk.Tk()
+Window = tk.Tk() ### I have created the window that will hold the whole app ###
 Window.geometry("700x700")
 Window.title("NitroNova")
 
@@ -888,7 +1259,10 @@ SearchBar.bind("<FocusOut>", search_focus_out)
 ### Setting up the search bar ###
 
 SidebarTitleLabel = tk.Label(HomePageFrame, text="NitroNova", font=("Agency FB", 35, "bold"), bg = "#2C3863")
+SidebarTitleLabel.configure(cursor="hand2")
+SidebarTitleLabel.bind("<Button-1>", lambda e: show_home())
 SidebarTitleLabel.place(x=10, y=15)
+
 SidebarDivider = tk.Frame(HomePageFrame, bg="#000000", width=4)
 SidebarDivider.place(x=175, y=0, height=700)
 
@@ -904,23 +1278,77 @@ SidebarDivider3.place(x=10, y=640)
 ### These split my page into different sections that I can add features on ###
 
 
-ProfileLabel = tk.Label(SidebarFrame, text="Profile", font=("Agency FB", 20, "bold"), bg="#2c3863", cursor="hand2")
-ProfileLabel.place(x=10, y=120)
+ProfileLabel = construct(SidebarFrame, "Label", "Profile", 10, 120, 20, True)
+ProfileLabel.configure(bg="#2c3863", fg="#000000")
 ProfileLabel.bind("<Button-1>", lambda e: ProfileManager().open_profile())
 
-SettingsLabel = tk.Label(SidebarFrame, text="Settings", font=("Agency FB", 20, "bold"), bg="#2c3863", cursor="hand2")
-SettingsLabel.place(x=10, y=160)
+SettingsLabel = construct(SidebarFrame, "Label", "Settings", 10, 160, 20, True)
+SettingsLabel.configure(bg="#2c3863", fg="#000000")
 SettingsLabel.bind("<Button-1>", lambda e: change_frame(HomePageFrame, SettingsFrame))
 
-OfflineLabel = tk.Label(SidebarFrame, text="Offline", font=("Agency FB", 20, "bold"), bg="#2c3863", cursor="hand2")
-OfflineLabel.place(x=10, y=200)
+OfflineLabel = construct(SidebarFrame, "Label", "Offline", 10, 200, 20, True)
+OfflineLabel.configure(bg="#2c3863", fg="#000000")
 OfflineLabel.bind("<Button-1>", lambda e: change_frame(HomePageFrame, OfflineFrame))
 
-SuggestedTracksLabel = tk.Label(SuggestedFrame, text="Suggested Tracks", font=("Agency FB", 25, "bold"), bg="#0A0A2A", fg="#E8FFF0")
+HomeLabel = construct(SidebarFrame, "Label", "Home", 10, 250, 20, True)
+HomeLabel.configure(bg="#2c3863", fg="#000000")
+HomeLabel.bind("<Button-1>", lambda e: show_home())
+
+PlaylistsLabel = construct(SidebarFrame, "Label", "Playlists", 10, 290, 20, True)
+PlaylistsLabel.configure(bg="#2c3863", fg="#000000")
+PlaylistsLabel.bind("<Button-1>", lambda e: show_playlists())
+
+SuggestedTracksLabel = construct(SuggestedFrame, "Label", "Suggested Tracks", 10, 5, 25)
 SuggestedTracksLabel.place(x=10, y=5)
 
-YourPlaylistsLabel = tk.Label(PlaylistsFrame, text="Your Playlists", font=("Agency FB", 25, "bold"), bg="#0A0A2A", fg="#E8FFF0")
-YourPlaylistsLabel.place(x=10, y=5)
+YourPlaylistsLabel = construct(PlaylistsFrame, "Label", "Your Playlists", 10, 15, 30)
+
+NewPlaylistButton = construct(PlaylistsFrame, "Button", "+ New Playlist", 1050, 5, 18)
+NewPlaylistButton.configure(width=14, command=lambda: PlaylistManager().create_playlist())
+
+PlaylistList = tk.Listbox(PlaylistsFrame,
+                          font=("Agency FB", 22, "bold"),
+                          bg="#0A0A2A",
+                          fg="#E8FFF0",
+                          bd=0,
+                          highlightthickness=0,
+                          selectbackground="#40E0D0",
+                          selectforeground="#0A0A2A")
+
+PlaylistList.place(x=10, y=75, width=700, height=330)
+
+PlaylistList.bind("<<ListboxSelect>>",lambda event: PlaylistManager().open_selected_playlist(event))
+
+PlaylistDetailFrame = tk.Frame(HomePageFrame, bg="#0A0A2A")
+
+PlaylistDetailTitle = construct(PlaylistDetailFrame, "Label", "Playlist", 10, 5, 30)
+
+PlaylistDetailBackButton = construct(PlaylistDetailFrame, "Button", "<< Back", 1050, 5, 18)
+PlaylistDetailBackButton.configure(width=10, command=lambda: show_home())
+
+PlaylistDeleteButton = construct(PlaylistDetailFrame, "Button", "Delete Playlist", 850, 5, 18)
+PlaylistDeleteButton.configure(width=14,
+                               command=lambda: PlaylistManager().delete_current_playlist())
+
+PlaylistSongList = tk.Listbox(PlaylistDetailFrame,
+                              font=("Agency FB", 18, "bold"),
+                              bg="#0A0A2A",
+                              fg="#E8FFF0",
+                              bd=0,
+                              highlightthickness=0,
+                              selectbackground="#40E0D0",
+                              selectforeground="#0A0A2A")
+
+PlaylistSongList.place(x=10, y=55, width=1050, height=420)
+
+PlaylistSongList.bind("<<ListboxSelect>>",
+                      lambda event: PlaylistManager().play_selected_playlist_song())
+
+PlaylistRemoveButton = construct(PlaylistDetailFrame, "Button", "Remove Selected", 10, 490, 18)
+PlaylistRemoveButton.configure(width=16,
+                               command=lambda: PlaylistManager().remove_selected_song())
+
+PlaylistDetailCountLabel = construct(PlaylistDetailFrame, "Label", "", 300, 490, 18)
 
 NowPlayingLabel = tk.Label(PlayerBar, text="Nothing is played", font=("Agency FB", 25, "bold"), bg="#0A0A2A", fg="#E8FFF0")
 NowPlayingLabel.place(x=150, y=2)
@@ -938,6 +1366,7 @@ SearchButton.configure(command=run_search)
 SearchButton.place(x=520, y=12, width=40, height=36)
 
 PreviousButton = tk.Button(PlayerBar, text="⏮", font=("Segoe UI Emoji", 22), bg="#0A0A2A", fg="#E8FFF0", bd=0, cursor="hand2")
+PreviousButton.configure(command=previous_song_button)
 PreviousButton.place(x=10, y=10, width=40, height=40)
 
 PlayButton = tk.Button(PlayerBar, text="▶", font=("Segoe UI Emoji", 22), bg="#0A0A2A", fg="#E8FFF0", bd=0, cursor="hand2")
@@ -945,10 +1374,12 @@ PlayButton.place(x=55, y=10, width=40, height=40)
 PlayButton.configure(command=toggle_play)
 
 NextButton = tk.Button(PlayerBar, text="⏭", font=("Segoe UI Emoji", 22), bg="#0A0A2A", fg="#E8FFF0", bd=0, cursor="hand2")
+NextButton.configure(command=next_song_button)
 NextButton.place(x=100, y=10, width=40, height=40)
 
-MoreButton = tk.Button(PlayerBar, text="⋯", font=("Segoe UI Emoji", 22), bg="#2c3863", fg="#E8FFF0", bd=0, cursor="hand2")
-MoreButton.place(x=900, y=10, width=40, height=40)
+AddSongButton = tk.Button(PlayerBar, text="+", font=("Segoe UI Emoji", 22), bg="#2c3863", fg="#E8FFF0", bd=0, cursor="hand2")
+AddSongButton.configure(command=add_current_song)
+AddSongButton.place(x=900, y=10, width=40, height=40)
 
 ExpandButton = tk.Button(PlayerBar, text="▲", font=("Segoe UI Emoji", 22), bg="#2c3863", fg="#E8FFF0", bd=0, cursor="hand2")
 ExpandButton.place(x=950, y=10, width=40, height=40)
